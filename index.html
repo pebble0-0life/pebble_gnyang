@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#2f3a35">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>노트</title>
+<style>
+  :root{color-scheme:light dark}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font:16px/1.5 system-ui,sans-serif;background:#2f3a35;color:#eef0ea}
+  form{width:min(320px,86vw);display:flex;flex-direction:column;gap:12px}
+  h1{font-size:20px;margin:0 0 4px;font-weight:600}
+  input{font:inherit;padding:12px;border-radius:10px;border:1px solid #6b7a72;background:#1f2723;color:inherit}
+  button{font:inherit;padding:12px;border-radius:10px;border:0;background:#c9b27a;color:#1f2723;font-weight:600}
+  button:disabled{opacity:.6}
+  #msg{min-height:1.5em;font-size:14px;color:#f2c9a0}
+  label{font-size:14px;display:flex;gap:8px;align-items:center}
+  a{color:#c9b27a;font-size:13px}
+</style></head>
+<body>
+<form id="f" hidden>
+  <h1>🔒 노트</h1>
+  <input id="pw" type="password" autocomplete="current-password" placeholder="비밀번호" required>
+  <label><input id="show" type="checkbox"> 글자 보이기</label>
+  <button id="go">열기</button>
+  <div id="msg"></div>
+</form>
+<div id="wait">여는 중…</div>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var enc = new TextEncoder();
+  function say(t) { $('msg').textContent = t; }
+  function showForm(t) { $('wait').hidden = true; $('f').hidden = false; if (t) say(t); $('pw').focus(); }
+
+  function db(mode, fn) {
+    return new Promise(function (ok, bad) {
+      var req = indexedDB.open('phone-note', 1);
+      req.onupgradeneeded = function () { req.result.createObjectStore('k'); };
+      req.onerror = function () { bad(req.error); };
+      req.onsuccess = function () {
+        var tx = req.result.transaction('k', mode), r = fn(tx.objectStore('k'));
+        tx.oncomplete = function () { ok(r && r.result); };
+        tx.onerror = function () { bad(tx.error); };
+      };
+    });
+  }
+  function hex(b) { return Array.from(new Uint8Array(b), function (x) { return x.toString(16).padStart(2, '0'); }).join(''); }
+  async function nameOf(mac, p) { return hex(await crypto.subtle.sign('HMAC', mac, enc.encode('n:' + p))).slice(0, 32); }
+
+  async function derive(pw) {
+    var s = await (await fetch('salt.json', { cache: 'no-cache' })).json();
+    var salt = Uint8Array.from(atob(s.salt), function (c) { return c.charCodeAt(0); });
+    var base = await crypto.subtle.importKey('raw', enc.encode(pw.normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
+    var bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: salt, iterations: s.iter }, base, 512));
+    return {
+      aes: await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['decrypt']),
+      mac: await crypto.subtle.importKey('raw', bits.slice(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    };
+  }
+  // 열쇠가 맞는지: 확인 조각을 풀어 봄. 맞으면 첫 쪽 이름을 돌려줌
+  async function check(k) {
+    var u = 'e/' + await nameOf(k.mac, '__check__'), r;
+    try { r = await fetch(u, { cache: 'no-cache' }); }
+    catch (e) { r = await caches.match(new URL(u, location.href).pathname); if (!r) throw new Error('net'); }
+    if (!r.ok) throw new Error(r.status === 404 ? 'bad' : 'net');   // 404 = 그 비밀번호로 만든 이름이 없음 = 틀림
+    var buf = new Uint8Array(await r.arrayBuffer());
+    var plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12), additionalData: enc.encode('__check__') }, k.aes, buf.slice(12));
+    return JSON.parse(new TextDecoder().decode(plain)).start;
+  }
+  function open(start) {
+    location.replace('v/' + start.split('/').map(encodeURIComponent).join('/'));
+  }
+
+  async function boot() {
+    if (!('serviceWorker' in navigator) || !window.crypto || !crypto.subtle) { showForm('이 브라우저는 안 돼 (크롬으로 열어 줘)'); return; }
+    var reg = await navigator.serviceWorker.register('sw.js');
+    await navigator.serviceWorker.ready;
+    window.__reg = reg;
+    if (/[?&]lock=1/.test(location.search)) { await db('readwrite', function (s) { return s.delete('keys'); }); tell(); showForm('잠갔어'); return; }
+    var k = await db('readonly', function (s) { return s.get('keys'); });
+    if (!k) { showForm(); return; }
+    try { open(await check(k)); }
+    catch (e) { showForm(e.message === 'net' ? '인터넷이 안 되고 저장된 것도 없어' : '비밀번호가 바뀌었어. 다시 넣어 줘'); }
+  }
+  function tell() {
+    var sw = navigator.serviceWorker.controller || (window.__reg && window.__reg.active);
+    if (sw) sw.postMessage('keys-changed');
+  }
+
+  $('show').onchange = function () { $('pw').type = this.checked ? 'text' : 'password'; };
+  $('f').onsubmit = async function (ev) {
+    ev.preventDefault();
+    $('go').disabled = true; say('여는 중…');
+    try {
+      var k = await derive($('pw').value);
+      var start;
+      try { start = await check(k); } catch (e) { say(e.message === 'net' ? '인터넷 연결을 확인해 줘' : '비밀번호가 틀렸어'); $('go').disabled = false; return; }
+      await db('readwrite', function (s) { return s.put(k, 'keys'); });
+      tell();
+      open(start);
+    } catch (e) { say('문제가 생겼어: ' + e.message); $('go').disabled = false; }
+  };
+  boot().catch(function (e) { showForm('문제가 생겼어: ' + e.message); });
+})();
+</script>
+</body></html>
