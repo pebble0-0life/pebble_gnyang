@@ -71,7 +71,8 @@
     return JSON.parse(new TextDecoder().decode(plain)).start;
   }
   function open(start) {
-    location.replace('v/' + start.split('/').map(encodeURIComponent).join('/'));
+    var i = start.indexOf('#'), hash = i >= 0 ? start.slice(i) : '', p = i >= 0 ? start.slice(0, i) : start;   // 12-16 #쪽 (쉬는 시간)
+    location.replace('v/' + p.split('/').map(encodeURIComponent).join('/') + hash);
   }
 
   async function boot() {
